@@ -48,7 +48,6 @@ MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", 
 _last_request_time = {}
 
 
-# ---------- DB ----------
 def init_db():
     conn = sqlite3.connect("requests.db")
     conn.execute("""
@@ -66,6 +65,14 @@ def init_db():
             status TEXT DEFAULT 'new',
             consent INTEGER DEFAULT 0,
             reminder_sent INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER,
+            text TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -89,6 +96,24 @@ def init_db():
             pass
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+
+    # Переносим старую одиночную заметку admin_note в таблицу notes (один раз)
+    legacy = conn.execute(
+        "SELECT id, admin_note FROM requests WHERE admin_note IS NOT NULL AND admin_note != ''"
+    ).fetchall()
+    for req_id, old_note in legacy:
+        exists = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE request_id=? AND text=?",
+            (req_id, old_note)
+        ).fetchone()[0]
+        if not exists:
+            conn.execute(
+                "INSERT INTO notes (request_id, text) VALUES (?, ?)",
+                (req_id, old_note)
+            )
+    if legacy:
+        conn.execute("UPDATE requests SET admin_note='' WHERE admin_note IS NOT NULL AND admin_note != ''")
+
     conn.commit()
     conn.close()
 
@@ -134,6 +159,26 @@ def get_client_history(user_id):
         "SELECT id, service, status, appointment_date, appointment_time, created_at "
         "FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 20",
         (user_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def add_note(req_id, text):
+    conn = sqlite3.connect("requests.db")
+    conn.execute(
+        "INSERT INTO notes (request_id, text) VALUES (?, ?)",
+        (req_id, text)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_notes(req_id):
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, text, created_at FROM notes WHERE request_id=? ORDER BY id",
+        (req_id,)
     ).fetchall()
     conn.close()
     return rows
@@ -208,7 +253,6 @@ def get_available_times(date_str):
     return result
 
 
-# ---------- Keyboards ----------
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="new_request")],
@@ -304,7 +348,6 @@ def returning_kb():
     ])
 
 
-# ---------- States ----------
 class Form(StatesGroup):
     returning = State()
     name = State()
@@ -332,22 +375,24 @@ def is_admin(user_id):
     return ADMIN_ID and user_id == ADMIN_ID
 
 
-# ---------- /start, /cancel ----------
 @dp.message(Command("start"))
 async def start(message: Message, state: FSMContext):
     await state.clear()
+    await state.set_state(None)
     await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
 
 
 @dp.message(Command("cancel"))
 async def cancel_cmd(message: Message, state: FSMContext):
     await state.clear()
+    await state.set_state(None)
     await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
     await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
 
 
 async def cancel_inline(callback: CallbackQuery, state: FSMContext):
     await state.clear()
+    await state.set_state(None)
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -356,7 +401,6 @@ async def cancel_inline(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# ---------- New request ----------
 @dp.callback_query(F.data == "new_request")
 async def new_request(callback: CallbackQuery, state: FSMContext):
     current = await state.get_state()
@@ -417,6 +461,7 @@ async def returning_no(callback: CallbackQuery, state: FSMContext):
 async def get_name(message: Message, state: FSMContext):
     if message.text == "❌ Отмена":
         await state.clear()
+        await state.set_state(None)
         await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
         await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
         return
@@ -439,6 +484,7 @@ async def get_name(message: Message, state: FSMContext):
 async def get_phone(message: Message, state: FSMContext):
     if message.text == "❌ Отмена":
         await state.clear()
+        await state.set_state(None)
         await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
         await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
         return
@@ -580,6 +626,7 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
     )
     _last_request_time[user_id] = datetime.now(timezone.utc).timestamp()
     await state.clear()
+    await state.set_state(None)
 
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -629,15 +676,15 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
                 InlineKeyboardButton(text="❌ Отклонить", callback_data=f"adm:reject:{req_id}"),
             ],
             [
-                InlineKeyboardButton(text="📝 Заметка", callback_data=f"adm:note:{req_id}"),
-                InlineKeyboardButton(text="📊 История", callback_data=f"adm:hist:{user_id}"),
+                InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
+                InlineKeyboardButton(text="📋 Заметки", callback_data=f"adm:notes:{req_id}"),
             ],
+            [InlineKeyboardButton(text="📊 История", callback_data=f"adm:hist:{user_id}")],
         ])
         await bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_kb, parse_mode="HTML")
     await callback.answer()
 
 
-# ---------- Back / Cancel buttons ----------
 @dp.callback_query(F.data == "cancel")
 async def cancel_btn(callback: CallbackQuery, state: FSMContext):
     await cancel_inline(callback, state)
@@ -646,6 +693,7 @@ async def cancel_btn(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "back:main")
 async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
+    await state.set_state(None)
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -711,7 +759,6 @@ async def back_comment(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# ---------- Info buttons ----------
 @dp.callback_query(F.data == "prices")
 async def prices(callback: CallbackQuery):
     photo_id = get_setting("photo_file_id")
@@ -741,7 +788,6 @@ async def help_cb(callback: CallbackQuery):
     await callback.answer()
 
 
-# ---------- Admin actions ----------
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_action(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -757,7 +803,10 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [InlineKeyboardButton(text="🛠 В работе", callback_data="noop")],
-            [InlineKeyboardButton(text="📝 Заметка", callback_data=f"adm:note:{req_id}")],
+            [
+                InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
+                InlineKeyboardButton(text="📋 Заметки", callback_data=f"adm:notes:{req_id}"),
+            ],
         ])
         try:
             await callback.message.edit_reply_markup(reply_markup=kb)
@@ -779,9 +828,27 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
 
     elif action == "note":
         req_id = int(parts[2])
+        current = await state.get_state()
+        if current == AdminForm.note.state:
+            await callback.answer("Вы уже вводите заметку. Напишите текст в чат.", show_alert=True)
+            return
         await state.set_state(AdminForm.note)
         await state.update_data(note_req_id=req_id)
-        await callback.message.answer(f"Введите заметку к заявке #{req_id}:")
+        await callback.message.answer(
+            f"Введите заметку к заявке #{req_id} (она добавится в список):"
+        )
+        await callback.answer()
+
+    elif action == "notes":
+        req_id = int(parts[2])
+        notes = get_notes(req_id)
+        if not notes:
+            await callback.answer("Заметок пока нет", show_alert=True)
+            return
+        lines = [f"📋 <b>Заметки к заявке #{req_id}:</b>"]
+        for nid, text, created in notes:
+            lines.append(f"#{nid} [{created}] {html.escape(text)}")
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
         await callback.answer()
 
     elif action == "hist":
@@ -800,9 +867,14 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
 
 
-@dp.message(AdminForm.note)
+@dp.message(StateFilter(AdminForm.note))
 async def save_note(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
+        return
+    if message.text and message.text.startswith("/"):
+        await state.clear()
+        await state.set_state(None)
+        await message.answer("Ввод заметки отменён. Отправьте команду ещё раз.")
         return
     data = await state.get_data()
     req_id = data.get("note_req_id")
@@ -812,11 +884,9 @@ async def save_note(message: Message, state: FSMContext):
     if not req_id or not note:
         await message.answer("Заметка отменена.")
         return
-    conn = sqlite3.connect("requests.db")
-    conn.execute("UPDATE requests SET admin_note=? WHERE id=?", (note, req_id))
-    conn.commit()
-    conn.close()
-    await message.answer(f"✅ Заметка к заявке #{req_id} сохранена: {note}")
+    add_note(req_id, note)
+    total = len(get_notes(req_id))
+    await message.answer(f"✅ Заметка сохранена к заявке #{req_id}. Всего заметок: {total}")
 
 
 @dp.callback_query(F.data == "noop")
@@ -824,7 +894,6 @@ async def noop(callback: CallbackQuery):
     await callback.answer("Статус уже обновлён")
 
 
-# ---------- Admin commands ----------
 @dp.message(Command("admin"))
 async def admin_list(message: Message):
     if not is_admin(message.from_user.id):
@@ -832,7 +901,7 @@ async def admin_list(message: Message):
         return
     conn = sqlite3.connect("requests.db")
     rows = conn.execute(
-        "SELECT id, name, phone, service, appointment_date, appointment_time, status, admin_note "
+        "SELECT id, name, phone, service, appointment_date, appointment_time, status "
         "FROM requests ORDER BY id DESC LIMIT 10"
     ).fetchall()
     conn.close()
@@ -843,11 +912,13 @@ async def admin_list(message: Message):
     lines = ["📋 <b>Последние заявки:</b>"]
     for r in rows:
         icon = icons.get(r[6], "•")
-        note_line = f"\n   📝 {html.escape(r[7])}" if r[7] else ""
         lines.append(
             f"{icon} <b>#{r[0]}</b> | {html.escape(r[1])} | {html.escape(r[2])}\n"
-            f"   {html.escape(r[3])} | {r[4] or '-'} {r[5] or ''}{note_line}"
+            f"   {html.escape(r[3])} | {r[4] or '-'} {r[5] or ''}"
         )
+        notes = get_notes(r[0])
+        for nid, text, created in notes:
+            lines.append(f"   📝 #{nid} [{created}] {html.escape(text)}")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -947,7 +1018,8 @@ async def save_services(message: Message, state: FSMContext):
         return
     set_setting("services", value)
     await state.clear()
-    await message.answer(f"✅ Услуги обновлены.", parse_mode="HTML")
+    await state.set_state(None)
+    await message.answer("✅ Услуги обновлены.")
 
 
 @dp.message(Command("edit_prices"))
@@ -968,6 +1040,7 @@ async def save_prices(message: Message, state: FSMContext):
         return
     set_setting("prices_text", value)
     await state.clear()
+    await state.set_state(None)
     await message.answer("✅ Текст цен обновлён.")
 
 
@@ -989,6 +1062,7 @@ async def save_contacts(message: Message, state: FSMContext):
         return
     set_setting("contacts_text", value)
     await state.clear()
+    await state.set_state(None)
     await message.answer("✅ Контакты обновлены.")
 
 
@@ -1010,6 +1084,7 @@ async def save_welcome(message: Message, state: FSMContext):
         return
     set_setting("welcome_text", value)
     await state.clear()
+    await state.set_state(None)
     await message.answer("✅ Приветствие обновлено.")
 
 
@@ -1031,6 +1106,7 @@ async def save_consent(message: Message, state: FSMContext):
         return
     set_setting("consent_text", value)
     await state.clear()
+    await state.set_state(None)
     await message.answer("✅ Текст согласия обновлён.")
 
 
@@ -1058,11 +1134,9 @@ async def del_photo_cmd(message: Message):
     await message.answer("🗑 Фото удалено.")
 
 
-# ---------- Reminders ----------
 async def process_reminders(bot: Bot):
     local_now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)
 
-    # 1. Напоминание клиенту за 1 час
     conn = sqlite3.connect("requests.db")
     rows = conn.execute(
         "SELECT id, user_id, service, appointment_date, appointment_time "
@@ -1093,7 +1167,6 @@ async def process_reminders(bot: Bot):
             conn.commit()
             conn.close()
 
-    # 2. Утренний список админу
     today_str = local_now.date().isoformat()
     if get_setting("morning_sent_date", "") != today_str and local_now.hour >= 9:
         conn = sqlite3.connect("requests.db")
@@ -1126,7 +1199,6 @@ async def reminder_loop(bot: Bot):
         await asyncio.sleep(60)
 
 
-# ---------- Main ----------
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
