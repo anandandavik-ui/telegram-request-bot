@@ -817,7 +817,8 @@ async def save_note(message: Message, state: FSMContext):
     conn.execute("UPDATE requests SET admin_note=? WHERE id=?", (note, req_id))
     conn.commit()
     conn.close()
-    await state.clear()
+    await state.set_state(None)
+    await state.set_data({})
     await message.answer(f"✅ Заметка к заявке #{req_id} сохранена.")
 
 
