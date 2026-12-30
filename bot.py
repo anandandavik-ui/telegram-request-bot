@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatAction
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -14,7 +15,7 @@ from aiogram.types import (
     Message, CallbackQuery, BufferedInputFile,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove,
-    ChatAction, ErrorEvent
+    ErrorEvent
 )
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -1500,7 +1501,6 @@ async def process_reminders(bot: Bot):
             conn.commit()
             conn.close()
 
-    # Запрос отзыва через день после записи
     conn = sqlite3.connect("requests.db")
     review_rows = conn.execute(
         "SELECT id, user_id, service, appointment_date, appointment_time "
