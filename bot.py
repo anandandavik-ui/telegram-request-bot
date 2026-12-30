@@ -1,14 +1,17 @@
 import asyncio
+import csv
 import html
+import io
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    Message, CallbackQuery,
+    Message, CallbackQuery, BufferedInputFile,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
 )
@@ -19,24 +22,33 @@ try:
 except ValueError:
     ADMIN_ID = 0
 
-SERVICES = ["Консультация", "Ремонт", "Другое"]
+try:
+    TIMEZONE_OFFSET_HOURS = int(os.getenv("TIMEZONE_OFFSET", "3").strip() or "3")
+except ValueError:
+    TIMEZONE_OFFSET_HOURS = 3
 
-PRICES_TEXT = (
-    "💼 <b>Услуги и цены</b>\n\n"
-    "• Консультация — 1 000 ₽\n"
-    "• Ремонт — от 2 000 ₽\n"
-    "• Другое — по договорённости\n\n"
-    "Нажмите «Оставить заявку», чтобы мы связались с вами."
-)
+SPAM_COOLDOWN_SECONDS = 120
+SLOT_TIMES = ["10:00", "12:00", "14:00", "16:00", "18:00"]
+DAYS_AHEAD = 7
 
-CONTACTS_TEXT = (
-    "📞 <b>Контакты</b>\n\n"
-    "Телефон: +7 999 000-00-00\n"
-    "Telegram: @ваш_ник\n"
-    "Адрес: укажите здесь"
-)
+DEFAULT_SETTINGS = {
+    "services": "Консультация, Ремонт, Другое",
+    "prices_text": "💼 <b>Услуги и цены</b>\n\n• Консультация — 1 000 ₽\n• Ремонт — от 2 000 ₽\n• Другое — по договорённости",
+    "contacts_text": "📞 <b>Контакты</b>\n\nТелефон: +7 999 000-00-00\nTelegram: @ваш_ник\nАдрес: укажите здесь",
+    "welcome_text": "👋 Здравствуйте! Я помогу быстро оставить заявку. Выберите действие в меню ниже.",
+    "photo_file_id": "",
+    "consent_text": "Нажимая «Согласен», вы даёте согласие на обработку персональных данных.",
+    "morning_sent_date": "",
+    "services_header": "Выберите услугу:",
+}
+
+WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+
+_last_request_time = {}
 
 
+# ---------- DB ----------
 def init_db():
     conn = sqlite3.connect("requests.db")
     conn.execute("""
@@ -47,31 +59,93 @@ def init_db():
             name TEXT,
             phone TEXT,
             service TEXT,
-            preferred_time TEXT,
+            appointment_date TEXT,
+            appointment_time TEXT,
             comment TEXT,
+            admin_note TEXT DEFAULT '',
             status TEXT DEFAULT 'new',
+            consent INTEGER DEFAULT 0,
+            reminder_sent INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    for col, default in [
-        ("preferred_time", "TEXT"),
-        ("status", "TEXT DEFAULT 'new'"),
-    ]:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    migrations = [
+        ("appointment_date", "TEXT"),
+        ("appointment_time", "TEXT"),
+        ("admin_note", "TEXT DEFAULT ''"),
+        ("consent", "INTEGER DEFAULT 0"),
+        ("reminder_sent", "INTEGER DEFAULT 0"),
+    ]
+    for col, typedef in migrations:
         try:
-            conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {default}")
+            conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {typedef}")
         except sqlite3.OperationalError:
             pass
+    for k, v in DEFAULT_SETTINGS.items():
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
     conn.commit()
     conn.close()
 
 
-def save_request(user_id, username, name, phone, service, preferred_time, comment):
+def get_setting(key, default=""):
+    conn = sqlite3.connect("requests.db")
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    conn.close()
+    if row:
+        return row[0]
+    return DEFAULT_SETTINGS.get(key, default)
+
+
+def set_setting(key, value):
+    conn = sqlite3.connect("requests.db")
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_services():
+    raw = get_setting("services", "Консультация, Ремонт, Другое")
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def get_last_request(user_id):
+    conn = sqlite3.connect("requests.db")
+    row = conn.execute(
+        "SELECT name, phone FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 1",
+        (user_id,)
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def get_client_history(user_id):
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, service, status, appointment_date, appointment_time, created_at "
+        "FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 20",
+        (user_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def save_request(user_id, username, name, phone, service, appointment_date, appointment_time, comment):
     conn = sqlite3.connect("requests.db")
     cur = conn.execute(
         "INSERT INTO requests "
-        "(user_id, username, name, phone, service, preferred_time, comment, status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'new')",
-        (user_id, username, name, phone, service, preferred_time, comment)
+        "(user_id, username, name, phone, service, appointment_date, appointment_time, comment, status, consent) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', 1)",
+        (user_id, username, name, phone, service, appointment_date, appointment_time, comment)
     )
     req_id = cur.lastrowid
     conn.commit()
@@ -86,16 +160,55 @@ def set_status(req_id, status):
     conn.close()
 
 
-def get_request(req_id):
+def get_request_user(req_id):
+    conn = sqlite3.connect("requests.db")
+    row = conn.execute("SELECT user_id FROM requests WHERE id=?", (req_id,)).fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def is_slot_taken(date_str, time_str):
     conn = sqlite3.connect("requests.db")
     row = conn.execute(
-        "SELECT user_id, name, phone, service FROM requests WHERE id=?",
-        (req_id,)
+        "SELECT COUNT(*) FROM requests "
+        "WHERE appointment_date=? AND appointment_time=? AND status != 'rejected'",
+        (date_str, time_str)
     ).fetchone()
     conn.close()
-    return row
+    return row[0] > 0
 
 
+def get_available_dates():
+    today = (datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)).date()
+    return [today + timedelta(days=i) for i in range(DAYS_AHEAD)]
+
+
+def format_date_button(d, today):
+    if d == today:
+        return f"Сегодня, {d.day} {MONTHS[d.month-1]}"
+    if d == today + timedelta(days=1):
+        return f"Завтра, {d.day} {MONTHS[d.month-1]}"
+    return f"{WEEKDAYS[d.weekday()]}, {d.day} {MONTHS[d.month-1]}"
+
+
+def get_available_times(date_str):
+    local_now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)
+    today_date = local_now.date()
+    chosen_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    result = []
+    for t in SLOT_TIMES:
+        if is_slot_taken(date_str, t):
+            continue
+        if chosen_date == today_date:
+            hh, mm = map(int, t.split(":"))
+            slot_dt = local_now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if slot_dt <= local_now + timedelta(minutes=30):
+                continue
+        result.append(t)
+    return result
+
+
+# ---------- Keyboards ----------
 def main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="new_request")],
@@ -108,79 +221,209 @@ def main_kb():
 
 
 def services_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=s, callback_data=f"svc:{i}")]
-        for i, s in enumerate(SERVICES)
+    services = get_services()
+    kb = [[InlineKeyboardButton(text=s, callback_data=f"svc:{i}")] for i, s in enumerate(services)]
+    kb.append([
+        InlineKeyboardButton(text="← Назад", callback_data="back:main"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"),
     ])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def name_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="❌ Отмена")]],
+        resize_keyboard=True, one_time_keyboard=True
+    )
 
 
 def phone_kb():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📱 Отправить мой номер", request_contact=True)]],
-        resize_keyboard=True,
-        one_time_keyboard=True
+        keyboard=[
+            [KeyboardButton(text="📱 Отправить мой номер", request_contact=True)],
+            [KeyboardButton(text="← Назад"), KeyboardButton(text="❌ Отмена")],
+        ],
+        resize_keyboard=True, one_time_keyboard=True
     )
 
 
-def skip_kb():
+def date_kb():
+    today = (datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)).date()
+    kb = []
+    for d in get_available_dates():
+        kb.append([InlineKeyboardButton(
+            text=format_date_button(d, today),
+            callback_data=f"date:{d.isoformat()}"
+        )])
+    kb.append([
+        InlineKeyboardButton(text="← Назад", callback_data="back:service"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def time_kb(date_str):
+    times = get_available_times(date_str)
+    if not times:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="← Другая дата", callback_data="back:date")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ])
+    kb = [[InlineKeyboardButton(text=t, callback_data=f"time:{date_str}:{t}")] for t in times]
+    kb.append([
+        InlineKeyboardButton(text="← Другая дата", callback_data="back:date"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def comment_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Пропустить", callback_data="skip_comment")]
+        [InlineKeyboardButton(text="Пропустить", callback_data="skip_comment")],
+        [
+            InlineKeyboardButton(text="← Назад", callback_data="back:time"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"),
+        ],
     ])
 
 
 def confirm_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Согласен и подтвердить", callback_data="confirm")],
         [
-            InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm"),
-            InlineKeyboardButton(text="✏️ Отмена", callback_data="cancel"),
-        ]
+            InlineKeyboardButton(text="← Назад", callback_data="back:comment"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"),
+        ],
     ])
 
 
+def returning_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Да, использовать", callback_data="returning_yes")],
+        [InlineKeyboardButton(text="✏️ Ввести заново", callback_data="returning_no")],
+    ])
+
+
+# ---------- States ----------
 class Form(StatesGroup):
+    returning = State()
     name = State()
     phone = State()
     service = State()
+    date = State()
     time = State()
     comment = State()
     confirm = State()
 
 
+class AdminForm(StatesGroup):
+    edit_prices = State()
+    edit_contacts = State()
+    edit_services = State()
+    edit_welcome = State()
+    edit_consent = State()
+    note = State()
+
+
 dp = Dispatcher()
 
 
+def is_admin(user_id):
+    return ADMIN_ID and user_id == ADMIN_ID
+
+
+# ---------- /start, /cancel ----------
 @dp.message(Command("start"))
-async def start(message: Message):
-    await message.answer(
-        "👋 Здравствуйте! Я помогу быстро оставить заявку. "
-        "Выберите действие в меню ниже.",
-        reply_markup=main_kb()
-    )
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
 
 
 @dp.message(Command("cancel"))
 async def cancel_cmd(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(
-        "Заполнение отменено. Вы снова в главном меню.",
-        reply_markup=ReplyKeyboardRemove()
-    )
-    await message.answer("Выберите действие:", reply_markup=main_kb())
+    await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
+    await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
 
 
+async def cancel_inline(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("Отменено.", reply_markup=main_kb())
+    await callback.answer()
+
+
+# ---------- New request ----------
 @dp.callback_query(F.data == "new_request")
 async def new_request(callback: CallbackQuery, state: FSMContext):
+    current = await state.get_state()
+    if current is not None:
+        await callback.answer("Сначала завершите или отмените текущую заявку (/cancel)", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    now_ts = datetime.now(timezone.utc).timestamp()
+    last = _last_request_time.get(user_id, 0)
+    if now_ts - last < SPAM_COOLDOWN_SECONDS:
+        wait = int(SPAM_COOLDOWN_SECONDS - (now_ts - last))
+        await callback.answer(f"Подождите {wait} сек", show_alert=True)
+        return
+
+    last_req = get_last_request(user_id)
+    if last_req:
+        name, phone = last_req
+        await state.set_state(Form.returning)
+        await state.update_data(prev_name=name, prev_phone=phone)
+        await callback.message.answer(
+            f"Здравствуйте, {html.escape(name)}! Использовать ваши данные?\n"
+            f"👤 {html.escape(name)}\n📞 {html.escape(phone)}",
+            reply_markup=returning_kb()
+        )
+        await callback.answer()
+        return
+
     await state.set_state(Form.name)
-    await callback.message.answer(
-        "Как вас зовут?",
-        reply_markup=ReplyKeyboardRemove()
-    )
+    await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
+    await callback.answer()
+
+
+@dp.callback_query(Form.returning, F.data == "returning_yes")
+async def returning_yes(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(name=data["prev_name"], phone=data["prev_phone"])
+    await state.set_state(Form.service)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await callback.answer()
+
+
+@dp.callback_query(Form.returning, F.data == "returning_no")
+async def returning_no(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.name)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
     await callback.answer()
 
 
 @dp.message(Form.name)
 async def get_name(message: Message, state: FSMContext):
-    name = (message.text or "").strip()
+    if message.text == "❌ Отмена":
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
+        await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
+        return
+    if not message.text:
+        await message.answer("Пожалуйста, напишите имя текстом.")
+        return
+    name = message.text.strip()
     if len(name) < 2:
         await message.answer("Напишите имя, минимум 2 символа.")
         return
@@ -194,6 +437,16 @@ async def get_name(message: Message, state: FSMContext):
 
 @dp.message(Form.phone)
 async def get_phone(message: Message, state: FSMContext):
+    if message.text == "❌ Отмена":
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
+        await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
+        return
+    if message.text == "← Назад":
+        await state.set_state(Form.name)
+        await message.answer("Как вас зовут?", reply_markup=name_kb())
+        return
+
     if message.contact and message.contact.phone_number:
         phone = message.contact.phone_number
     else:
@@ -203,60 +456,106 @@ async def get_phone(message: Message, state: FSMContext):
         await message.answer("Похоже, это не телефон. Напишите номер ещё раз.")
         return
     await state.update_data(phone=phone)
-    await state.set_state(Form.service)    
+    await state.set_state(Form.service)
     await message.answer("✅ Номер сохранён.", reply_markup=ReplyKeyboardRemove())
-    await message.answer("Выберите услугу:", reply_markup=services_kb())
+    await message.answer(get_setting("services_header"), reply_markup=services_kb())
 
 
 @dp.callback_query(Form.service, F.data.startswith("svc:"))
 async def get_service(callback: CallbackQuery, state: FSMContext):
     idx = int(callback.data.split(":")[1])
-    await state.update_data(service=SERVICES[idx])
+    services = get_services()
+    if idx >= len(services):
+        await callback.answer("Услуга не найдена")
+        return
+    await state.update_data(service=services[idx])
+    await state.set_state(Form.date)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await callback.answer()
+
+
+@dp.callback_query(Form.date, F.data.startswith("date:"))
+async def get_date(callback: CallbackQuery, state: FSMContext):
+    date_str = callback.data.split(":", 1)[1]
+    times = get_available_times(date_str)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if not times:
+        await callback.message.answer(
+            "На эту дату нет свободных слотов. Выберите другую.",
+            reply_markup=date_kb()
+        )
+        await callback.answer()
+        return
+    await state.update_data(appointment_date=date_str)
     await state.set_state(Form.time)
     await callback.message.answer(
-        "Когда вам удобно? Напишите, например: «завтра в 15:00» или «в любое время»."
+        f"Выберите время на {date_str}:",
+        reply_markup=time_kb(date_str)
     )
     await callback.answer()
 
 
-@dp.message(Form.time)
-async def get_time(message: Message, state: FSMContext):
-    t = (message.text or "").strip()
-    if len(t) < 2:
-        await message.answer("Напишите удобное время или «любое».")
+@dp.callback_query(Form.time, F.data.startswith("time:"))
+async def get_time(callback: CallbackQuery, state: FSMContext):
+    parts = callback.data.split(":")
+    date_str, time_str = parts[1], parts[2]
+    if is_slot_taken(date_str, time_str):
+        await callback.answer("Этот слот уже заняли. Выберите другой.", show_alert=True)
         return
-    await state.update_data(preferred_time=t)
+    await state.update_data(appointment_time=time_str)
     await state.set_state(Form.comment)
-    await message.answer(
-        "Комментарий? Если нет — нажмите «Пропустить» или напишите «-».",
-        reply_markup=skip_kb()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(
+        "Комментарий? Если нет — нажмите «Пропустить».",
+        reply_markup=comment_kb()
     )
+    await callback.answer()
 
 
 @dp.callback_query(Form.comment, F.data == "skip_comment")
 async def skip_comment(callback: CallbackQuery, state: FSMContext):
     await state.update_data(comment="-")
-    await ask_confirm(callback.message, state)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await show_confirm(callback.message, state)
     await callback.answer()
 
 
 @dp.message(Form.comment)
 async def get_comment(message: Message, state: FSMContext):
-    comment = (message.text or "").strip() or "-"
+    if not message.text:
+        await message.answer("Напишите комментарий текстом или нажмите «Пропустить».")
+        return
+    comment = message.text.strip() or "-"
     await state.update_data(comment=comment)
-    await ask_confirm(message, state)
+    await show_confirm(message, state)
 
 
-async def ask_confirm(message: Message, state: FSMContext):
+async def show_confirm(message: Message, state: FSMContext):
     data = await state.get_data()
     await state.set_state(Form.confirm)
+    consent = get_setting("consent_text")
     text = (
         "Проверьте заявку:\n\n"
-        f"👤 Имя: {data['name']}\n"
-        f"📞 Телефон: {data['phone']}\n"
-        f"💼 Услуга: {data['service']}\n"
-        f"🕒 Время: {data['preferred_time']}\n"
-        f"💬 Комментарий: {data['comment']}\n\n"
+        f"👤 Имя: {html.escape(data['name'])}\n"
+        f"📞 Телефон: {html.escape(data['phone'])}\n"
+        f"💼 Услуга: {html.escape(data['service'])}\n"
+        f"📅 Дата: {data['appointment_date']}\n"
+        f"🕒 Время: {data['appointment_time']}\n"
+        f"💬 Комментарий: {html.escape(data['comment'])}\n\n"
+        f"⚠️ {html.escape(consent)}\n\n"
         "Подтвердить?"
     )
     await message.answer(text, reply_markup=confirm_kb())
@@ -265,33 +564,63 @@ async def ask_confirm(message: Message, state: FSMContext):
 @dp.callback_query(Form.confirm, F.data == "confirm")
 async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
     data = await state.get_data()
+    user_id = callback.from_user.id
+    username = callback.from_user.username or ""
+
+    if is_slot_taken(data["appointment_date"], data["appointment_time"]):
+        await callback.answer("Слот только что заняли. Выберите другой.", show_alert=True)
+        await state.set_state(Form.date)
+        await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        return
+
     req_id = save_request(
-        callback.from_user.id,
-        callback.from_user.username or "",
-        data["name"],
-        data["phone"],
-        data["service"],
-        data["preferred_time"],
-        data["comment"]
+        user_id, username,
+        data["name"], data["phone"], data["service"],
+        data["appointment_date"], data["appointment_time"], data["comment"]
     )
+    _last_request_time[user_id] = datetime.now(timezone.utc).timestamp()
     await state.clear()
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     await callback.message.answer(
-        "✅ Заявка принята! Мы свяжемся с вами в ближайшее время.",
+        f"✅ Заявка №{req_id} принята! Мы свяжемся с вами.",
         reply_markup=main_kb()
     )
 
     if ADMIN_ID:
-        user_id = callback.from_user.id
-        uname = callback.from_user.username
-        user_line = f"@{uname}" if uname else f"ID {user_id}"
+        conn = sqlite3.connect("requests.db")
+        prev_count = conn.execute(
+            "SELECT COUNT(*) FROM requests WHERE user_id=? AND id != ?",
+            (user_id, req_id)
+        ).fetchone()[0]
+        last_prev = conn.execute(
+            "SELECT service FROM requests WHERE user_id=? AND id != ? ORDER BY id DESC LIMIT 1",
+            (user_id, req_id)
+        ).fetchone()
+        conn.close()
+
+        crm = ""
+        if prev_count > 0:
+            last_service = last_prev[0] if last_prev else "—"
+            crm = (
+                f"\n📊 Клиент уже обращался: {prev_count} раз(а), "
+                f"последняя услуга: {html.escape(last_service)}"
+            )
+        user_line = f"@{username}" if username else f"ID {user_id}"
+
         admin_text = (
             f"🔔 <b>Новая заявка #{req_id}</b>\n\n"
             f"👤 <b>Имя:</b> {html.escape(data['name'])}\n"
             f"📞 <b>Телефон:</b> {html.escape(data['phone'])}\n"
             f"💼 <b>Услуга:</b> {html.escape(data['service'])}\n"
-            f"🕒 <b>Время:</b> {html.escape(data['preferred_time'])}\n"
+            f"📅 <b>Дата:</b> {data['appointment_date']}\n"
+            f"🕒 <b>Время:</b> {data['appointment_time']}\n"
             f"💬 <b>Комментарий:</b> {html.escape(data['comment'])}\n"
             f"👤 <b>Клиент:</b> {html.escape(user_line)}"
+            f"{crm}"
         )
         admin_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
@@ -299,67 +628,107 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
                 InlineKeyboardButton(text="✅ В работу", callback_data=f"adm:take:{req_id}"),
                 InlineKeyboardButton(text="❌ Отклонить", callback_data=f"adm:reject:{req_id}"),
             ],
+            [
+                InlineKeyboardButton(text="📝 Заметка", callback_data=f"adm:note:{req_id}"),
+                InlineKeyboardButton(text="📊 История", callback_data=f"adm:hist:{user_id}"),
+            ],
         ])
-        await bot.send_message(
-            ADMIN_ID,
-            admin_text,
-            reply_markup=admin_kb,
-            parse_mode="HTML"
-        )
+        await bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_kb, parse_mode="HTML")
     await callback.answer()
 
 
-@dp.callback_query(Form.confirm, F.data == "cancel")
-async def cancel_form(callback: CallbackQuery, state: FSMContext):
+# ---------- Back / Cancel buttons ----------
+@dp.callback_query(F.data == "cancel")
+async def cancel_btn(callback: CallbackQuery, state: FSMContext):
+    await cancel_inline(callback, state)
+
+
+@dp.callback_query(F.data == "back:main")
+async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.answer("Отменено.", reply_markup=main_kb())
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(get_setting("welcome_text"), reply_markup=main_kb())
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("adm:"))
-async def admin_action(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа")
+@dp.callback_query(F.data == "back:service")
+async def back_service(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.service)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "back:date")
+async def back_date(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.date)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "back:time")
+async def back_time(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    date_str = data.get("appointment_date")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if not date_str:
+        await state.set_state(Form.date)
+        await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        await callback.answer()
         return
-    parts = callback.data.split(":")
-    action, req_id = parts[1], int(parts[2])
-    row = get_request(req_id)
-    if not row:
-        await callback.answer("Заявка не найдена")
-        return
-    user_id = row[0]
-
-    if action == "take":
-        set_status(req_id, "taken")
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
-            [InlineKeyboardButton(text="🛠 В работе", callback_data="noop")],
-        ])
-        await callback.message.edit_reply_markup(reply_markup=kb)
-        await callback.answer("Отмечено: в работе")
-    elif action == "reject":
-        set_status(req_id, "rejected")
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отклонено", callback_data="noop")],
-        ])
-        await callback.message.edit_reply_markup(reply_markup=kb)
-        await callback.answer("Отмечено: отклонено")
+    await state.set_state(Form.time)
+    await callback.message.answer(
+        f"Выберите время на {date_str}:",
+        reply_markup=time_kb(date_str)
+    )
+    await callback.answer()
 
 
-@dp.callback_query(F.data == "noop")
-async def noop(callback: CallbackQuery):
-    await callback.answer("Статус уже обновлён")
+@dp.callback_query(F.data == "back:comment")
+async def back_comment(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.comment)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(
+        "Комментарий? Если нет — нажмите «Пропустить».",
+        reply_markup=comment_kb()
+    )
+    await callback.answer()
 
 
+# ---------- Info buttons ----------
 @dp.callback_query(F.data == "prices")
 async def prices(callback: CallbackQuery):
-    await callback.message.answer(PRICES_TEXT, parse_mode="HTML")
+    photo_id = get_setting("photo_file_id")
+    text = get_setting("prices_text")
+    if photo_id:
+        try:
+            await callback.message.answer_photo(photo=photo_id, caption=text, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, parse_mode="HTML")
+    else:
+        await callback.message.answer(text, parse_mode="HTML")
     await callback.answer()
 
 
 @dp.callback_query(F.data == "contacts")
 async def contacts(callback: CallbackQuery):
-    await callback.message.answer(CONTACTS_TEXT, parse_mode="HTML")
+    await callback.message.answer(get_setting("contacts_text"), parse_mode="HTML")
     await callback.answer()
 
 
@@ -367,19 +736,105 @@ async def contacts(callback: CallbackQuery):
 async def help_cb(callback: CallbackQuery):
     await callback.message.answer(
         "Нажмите «📝 Оставить заявку» и ответьте на вопросы. "
-        "Чтобы прервать заполнение, отправьте /cancel."
+        "Чтобы прервать заполнение — /cancel."
     )
     await callback.answer()
 
 
+# ---------- Admin actions ----------
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_action(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    parts = callback.data.split(":")
+    action = parts[1]
+
+    if action == "take":
+        req_id = int(parts[2])
+        set_status(req_id, "taken")
+        user_id = get_request_user(req_id)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
+            [InlineKeyboardButton(text="🛠 В работе", callback_data="noop")],
+            [InlineKeyboardButton(text="📝 Заметка", callback_data=f"adm:note:{req_id}")],
+        ])
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("Отмечено: в работе")
+
+    elif action == "reject":
+        req_id = int(parts[2])
+        set_status(req_id, "rejected")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отклонено", callback_data="noop")],
+        ])
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("Отмечено: отклонено")
+
+    elif action == "note":
+        req_id = int(parts[2])
+        await state.set_state(AdminForm.note)
+        await state.update_data(note_req_id=req_id)
+        await callback.message.answer(f"Введите заметку к заявке #{req_id}:")
+        await callback.answer()
+
+    elif action == "hist":
+        user_id = int(parts[2])
+        history = get_client_history(user_id)
+        if not history:
+            await callback.answer("История пуста")
+            return
+        lines = [f"📊 <b>История клиента ID {user_id}:</b>"]
+        for h in history[:15]:
+            lines.append(
+                f"#{h[0]} | {html.escape(h[1] or '-')} | {h[2]} | "
+                f"{h[3] or '-'} {h[4] or ''} | {h[5]}"
+            )
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+        await callback.answer()
+
+
+@dp.message(AdminForm.note)
+async def save_note(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    if not message.text:
+        await message.answer("Пожалуйста, введите текст заметки.")
+        return
+    data = await state.get_data()
+    req_id = data.get("note_req_id")
+    note = message.text.strip()[:500]
+    if not req_id:
+        await state.clear()
+        return
+    conn = sqlite3.connect("requests.db")
+    conn.execute("UPDATE requests SET admin_note=? WHERE id=?", (note, req_id))
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer(f"✅ Заметка к заявке #{req_id} сохранена.")
+
+
+@dp.callback_query(F.data == "noop")
+async def noop(callback: CallbackQuery):
+    await callback.answer("Статус уже обновлён")
+
+
+# ---------- Admin commands ----------
 @dp.message(Command("admin"))
 async def admin_list(message: Message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         await message.answer("Нет доступа.")
         return
     conn = sqlite3.connect("requests.db")
     rows = conn.execute(
-        "SELECT id, name, phone, service, preferred_time, status, created_at "
+        "SELECT id, name, phone, service, appointment_date, appointment_time, status, admin_note "
         "FROM requests ORDER BY id DESC LIMIT 10"
     ).fetchall()
     conn.close()
@@ -389,19 +844,297 @@ async def admin_list(message: Message):
     icons = {"new": "🆕", "taken": "🛠", "rejected": "❌"}
     lines = ["📋 <b>Последние заявки:</b>"]
     for r in rows:
-        icon = icons.get(r[5], "•")
+        icon = icons.get(r[6], "•")
+        note_line = f"\n   📝 {html.escape(r[7])}" if r[7] else ""
         lines.append(
             f"{icon} <b>#{r[0]}</b> | {html.escape(r[1])} | {html.escape(r[2])}\n"
-            f"   {html.escape(r[3])} | {html.escape(r[4])} | {r[6]}"
+            f"   {html.escape(r[3])} | {r[4] or '-'} {r[5] or ''}{note_line}"
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
+@dp.message(Command("stats"))
+async def stats_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа.")
+        return
+    conn = sqlite3.connect("requests.db")
+    total = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    new = conn.execute("SELECT COUNT(*) FROM requests WHERE status='new'").fetchone()[0]
+    taken = conn.execute("SELECT COUNT(*) FROM requests WHERE status='taken'").fetchone()[0]
+    rejected = conn.execute("SELECT COUNT(*) FROM requests WHERE status='rejected'").fetchone()[0]
+    today_str = (datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)).date().isoformat()
+    today_count = conn.execute(
+        "SELECT COUNT(*) FROM requests WHERE date(created_at) = ?", (today_str,)
+    ).fetchone()[0]
+    conn.close()
+    text = (
+        f"📊 <b>Статистика</b>\n\n"
+        f"Всего: <b>{total}</b>\n"
+        f"🆕 Новых: {new}\n"
+        f"🛠 В работе: {taken}\n"
+        f"❌ Отклонено: {rejected}\n"
+        f"📅 Сегодня: {today_count}"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@dp.message(Command("export"))
+async def export_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа.")
+        return
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, created_at, user_id, username, name, phone, service, "
+        "appointment_date, appointment_time, comment, admin_note, status, consent "
+        "FROM requests ORDER BY id"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        await message.answer("Заявок нет.")
+        return
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "created_at", "user_id", "username", "name", "phone", "service",
+        "appointment_date", "appointment_time", "comment", "admin_note", "status", "consent"
+    ])
+    for r in rows:
+        writer.writerow(r)
+    data = buf.getvalue().encode("utf-8-sig")
+    file = BufferedInputFile(
+        data,
+        filename=f"requests_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+    )
+    await message.answer_document(file, caption=f"Экспорт заявок: {len(rows)} шт.")
+
+
+@dp.message(Command("settings"))
+async def settings_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа.")
+        return
+    text = (
+        f"⚙️ <b>Настройки</b>\n\n"
+        f"<b>Услуги:</b> {html.escape(get_setting('services'))}\n"
+        f"<b>Фото:</b> {'есть' if get_setting('photo_file_id') else 'нет'}\n\n"
+        f"Команды:\n"
+        f"/edit_services — список услуг через запятую\n"
+        f"/edit_prices — текст цен\n"
+        f"/edit_contacts — контакты\n"
+        f"/edit_welcome — приветствие\n"
+        f"/edit_consent — текст согласия\n"
+        f"/set_photo — прислать фото для «Услуги и цены»\n"
+        f"/del_photo — удалить фото"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@dp.message(Command("edit_services"))
+async def edit_services_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.edit_services)
+    await message.answer("Отправьте список услуг через запятую.\nНапример: Стрижка, Борода, Комплекс")
+
+
+@dp.message(AdminForm.edit_services)
+async def save_services(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Пустое значение. Попробуйте ещё раз.")
+        return
+    set_setting("services", value)
+    await state.clear()
+    await message.answer(f"✅ Услуги обновлены.", parse_mode="HTML")
+
+
+@dp.message(Command("edit_prices"))
+async def edit_prices_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.edit_prices)
+    await message.answer("Отправьте новый текст для «Услуги и цены». Поддерживается HTML (<b>, <i>).")
+
+
+@dp.message(AdminForm.edit_prices)
+async def save_prices(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Пустое значение.")
+        return
+    set_setting("prices_text", value)
+    await state.clear()
+    await message.answer("✅ Текст цен обновлён.")
+
+
+@dp.message(Command("edit_contacts"))
+async def edit_contacts_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.edit_contacts)
+    await message.answer("Отправьте новый текст для «Контакты». Поддерживается HTML.")
+
+
+@dp.message(AdminForm.edit_contacts)
+async def save_contacts(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Пустое значение.")
+        return
+    set_setting("contacts_text", value)
+    await state.clear()
+    await message.answer("✅ Контакты обновлены.")
+
+
+@dp.message(Command("edit_welcome"))
+async def edit_welcome_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.edit_welcome)
+    await message.answer("Отправьте новый текст приветствия (после /start).")
+
+
+@dp.message(AdminForm.edit_welcome)
+async def save_welcome(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Пустое значение.")
+        return
+    set_setting("welcome_text", value)
+    await state.clear()
+    await message.answer("✅ Приветствие обновлено.")
+
+
+@dp.message(Command("edit_consent"))
+async def edit_consent_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.edit_consent)
+    await message.answer("Отправьте новый текст согласия на обработку данных.")
+
+
+@dp.message(AdminForm.edit_consent)
+async def save_consent(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Пустое значение.")
+        return
+    set_setting("consent_text", value)
+    await state.clear()
+    await message.answer("✅ Текст согласия обновлён.")
+
+
+@dp.message(Command("set_photo"))
+async def set_photo_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("Отправьте фото для раздела «Услуги и цены».")
+
+
+@dp.message(F.photo, StateFilter(None))
+async def save_photo(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    file_id = message.photo[-1].file_id
+    set_setting("photo_file_id", file_id)
+    await message.answer("✅ Фото сохранено. Оно появится в разделе «Услуги и цены».")
+
+
+@dp.message(Command("del_photo"))
+async def del_photo_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    set_setting("photo_file_id", "")
+    await message.answer("🗑 Фото удалено.")
+
+
+# ---------- Reminders ----------
+async def process_reminders(bot: Bot):
+    local_now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)
+
+    # 1. Напоминание клиенту за 1 час
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, user_id, service, appointment_date, appointment_time "
+        "FROM requests "
+        "WHERE status IN ('new','taken') AND reminder_sent=0 "
+        "AND appointment_date IS NOT NULL AND appointment_time IS NOT NULL"
+    ).fetchall()
+    conn.close()
+
+    for r in rows:
+        req_id, user_id, service, d_str, t_str = r
+        try:
+            appointment = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        delta = appointment - local_now
+        if timedelta(minutes=55) <= delta <= timedelta(minutes=65):
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"🔔 Напоминание: сегодня в {t_str} у вас «{service}».\n"
+                    f"Если планы изменились — просто ответьте нам."
+                )
+            except Exception:
+                pass
+            conn = sqlite3.connect("requests.db")
+            conn.execute("UPDATE requests SET reminder_sent=1 WHERE id=?", (req_id,))
+            conn.commit()
+            conn.close()
+
+    # 2. Утренний список админу
+    today_str = local_now.date().isoformat()
+    if get_setting("morning_sent_date", "") != today_str and local_now.hour >= 9:
+        conn = sqlite3.connect("requests.db")
+        rows = conn.execute(
+            "SELECT name, phone, service, appointment_time "
+            "FROM requests WHERE appointment_date=? AND status != 'rejected' "
+            "ORDER BY appointment_time",
+            (today_str,)
+        ).fetchall()
+        conn.close()
+        if rows:
+            lines = [f"☀️ <b>Записи на сегодня ({today_str}):</b>"]
+            for r in rows:
+                lines.append(
+                    f"🕒 {r[3]} — {html.escape(r[0])} ({html.escape(r[2])}), {html.escape(r[1])}"
+                )
+            try:
+                await bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
+            except Exception:
+                pass
+        set_setting("morning_sent_date", today_str)
+
+
+async def reminder_loop(bot: Bot):
+    while True:
+        try:
+            await process_reminders(bot)
+        except Exception as e:
+            print(f"Reminder error: {e}")
+        await asyncio.sleep(60)
+
+
+# ---------- Main ----------
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
     init_db()
     bot = Bot(token=TOKEN)
+    asyncio.create_task(reminder_loop(bot))
     await dp.start_polling(bot)
 
 
