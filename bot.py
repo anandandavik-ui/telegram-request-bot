@@ -804,22 +804,19 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
 async def save_note(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-    if not message.text:
-        await message.answer("Пожалуйста, введите текст заметки.")
-        return
     data = await state.get_data()
     req_id = data.get("note_req_id")
-    note = message.text.strip()[:500]
-    if not req_id:
-        await state.clear()
+    note = (message.text or "").strip()[:500]
+    await state.clear()
+    await state.set_state(None)
+    if not req_id or not note:
+        await message.answer("Заметка отменена.")
         return
     conn = sqlite3.connect("requests.db")
     conn.execute("UPDATE requests SET admin_note=? WHERE id=?", (note, req_id))
     conn.commit()
     conn.close()
-    await state.set_state(None)
-    await state.set_data({})
-    await message.answer(f"✅ Заметка к заявке #{req_id} сохранена.")
+    await message.answer(f"✅ Заметка к заявке #{req_id} сохранена: {note}")
 
 
 @dp.callback_query(F.data == "noop")
