@@ -48,6 +48,22 @@ MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", 
 _last_request_time = {}
 
 
+def normalize_ru_phone(raw: str):
+    if not raw:
+        return None
+    s = raw.strip()
+    if not (s.startswith("8") or s.startswith("+7")):
+        return None
+    digits = "".join(c for c in s if c.isdigit())
+    if len(digits) != 11:
+        return None
+    if digits[0] not in ("7", "8"):
+        return None
+    if digits[1] != "9":
+        return None
+    return f"+7 {digits[1:4]} {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+
+
 def init_db():
     conn = sqlite3.connect("requests.db")
     conn.execute("""
@@ -97,7 +113,6 @@ def init_db():
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
 
-    # Переносим старую одиночную заметку admin_note в таблицу notes (один раз)
     legacy = conn.execute(
         "SELECT id, admin_note FROM requests WHERE admin_note IS NOT NULL AND admin_note != ''"
     ).fetchall()
@@ -475,7 +490,7 @@ async def get_name(message: Message, state: FSMContext):
     await state.update_data(name=name)
     await state.set_state(Form.phone)
     await message.answer(
-        "Отправьте номер кнопкой ниже или напишите вручную:",
+        "Отправьте номер кнопкой ниже или введите вручную в формате 8 9XX XXX XX XX / +7 9XX XXX XX XX:",
         reply_markup=phone_kb()
     )
 
@@ -493,14 +508,15 @@ async def get_phone(message: Message, state: FSMContext):
         await message.answer("Как вас зовут?", reply_markup=name_kb())
         return
 
-    if message.contact and message.contact.phone_number:
-        phone = message.contact.phone_number
-    else:
-        phone = (message.text or "").strip()
-    digits = "".join(c for c in phone if c.isdigit())
-    if len(digits) < 5:
-        await message.answer("Похоже, это не телефон. Напишите номер ещё раз.")
+    raw_phone = message.contact.phone_number if (message.contact and message.contact.phone_number) else (message.text or "")
+    phone = normalize_ru_phone(raw_phone)
+    if not phone:
+        await message.answer(
+            "❌ Неверный номер. Нужен российский мобильный в формате "
+            "8 9XX XXX XX XX или +7 9XX XXX XX XX (11 цифр, после 8/+7 должна быть 9)."
+        )
         return
+
     await state.update_data(phone=phone)
     await state.set_state(Form.service)
     await message.answer("✅ Номер сохранён.", reply_markup=ReplyKeyboardRemove())
@@ -802,7 +818,7 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         user_id = get_request_user(req_id)
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
-            [InlineKeyboardButton(text="🛠 В работе", callback_data="noop")],
+            [InlineKeyboardButton(text="✅ Закрыть заявку", callback_data=f"adm:close:{req_id}")],
             [
                 InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
                 InlineKeyboardButton(text="📋 Заметки", callback_data=f"adm:notes:{req_id}"),
@@ -812,7 +828,25 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
             await callback.message.edit_reply_markup(reply_markup=kb)
         except Exception:
             pass
-        await callback.answer("Отмечено: в работе")
+        await callback.answer("Заявка взята в работу")
+
+    elif action == "close":
+        req_id = int(parts[2])
+        set_status(req_id, "done")
+        user_id = get_request_user(req_id)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
+            [InlineKeyboardButton(text="✅ Заявка закрыта", callback_data="noop")],
+            [
+                InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
+                InlineKeyboardButton(text="📋 Заметки", callback_data=f"adm:notes:{req_id}"),
+            ],
+        ])
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("Заявка закрыта ✅")
 
     elif action == "reject":
         req_id = int(parts[2])
@@ -867,28 +901,6 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
 
 
-@dp.message(StateFilter(AdminForm.note))
-async def save_note(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    if message.text and message.text.startswith("/"):
-        await state.clear()
-        await state.set_state(None)
-        await message.answer("Ввод заметки отменён. Отправьте команду ещё раз.")
-        return
-    data = await state.get_data()
-    req_id = data.get("note_req_id")
-    note = (message.text or "").strip()[:500]
-    await state.clear()
-    await state.set_state(None)
-    if not req_id or not note:
-        await message.answer("Заметка отменена.")
-        return
-    add_note(req_id, note)
-    total = len(get_notes(req_id))
-    await message.answer(f"✅ Заметка сохранена к заявке #{req_id}. Всего заметок: {total}")
-
-
 @dp.callback_query(F.data == "noop")
 async def noop(callback: CallbackQuery):
     await callback.answer("Статус уже обновлён")
@@ -908,7 +920,7 @@ async def admin_list(message: Message):
     if not rows:
         await message.answer("Заявок пока нет.")
         return
-    icons = {"new": "🆕", "taken": "🛠", "rejected": "❌"}
+    icons = {"new": "🆕", "taken": "🛠", "done": "✅", "rejected": "❌"}
     lines = ["📋 <b>Последние заявки:</b>"]
     for r in rows:
         icon = icons.get(r[6], "•")
@@ -922,6 +934,31 @@ async def admin_list(message: Message):
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
+@dp.message(Command("active"))
+async def active_list(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа.")
+        return
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, name, phone, service, appointment_date, appointment_time, status "
+        "FROM requests WHERE status IN ('new','taken') ORDER BY id DESC LIMIT 20"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        await message.answer("🎉 Активных заявок нет — все обработаны!")
+        return
+    icons = {"new": "🆕", "taken": "🛠"}
+    lines = ["🔥 <b>Активные заявки:</b>"]
+    for r in rows:
+        icon = icons.get(r[6], "•")
+        lines.append(
+            f"{icon} <b>#{r[0]}</b> | {html.escape(r[1])} | {html.escape(r[2])}\n"
+            f"   {html.escape(r[3])} | {r[4] or '-'} {r[5] or ''}"
+        )
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("stats"))
 async def stats_cmd(message: Message):
     if not is_admin(message.from_user.id):
@@ -931,6 +968,7 @@ async def stats_cmd(message: Message):
     total = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
     new = conn.execute("SELECT COUNT(*) FROM requests WHERE status='new'").fetchone()[0]
     taken = conn.execute("SELECT COUNT(*) FROM requests WHERE status='taken'").fetchone()[0]
+    done = conn.execute("SELECT COUNT(*) FROM requests WHERE status='done'").fetchone()[0]
     rejected = conn.execute("SELECT COUNT(*) FROM requests WHERE status='rejected'").fetchone()[0]
     today_str = (datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)).date().isoformat()
     today_count = conn.execute(
@@ -942,6 +980,7 @@ async def stats_cmd(message: Message):
         f"Всего: <b>{total}</b>\n"
         f"🆕 Новых: {new}\n"
         f"🛠 В работе: {taken}\n"
+        f"✅ Закрыто: {done}\n"
         f"❌ Отклонено: {rejected}\n"
         f"📅 Сегодня: {today_count}"
     )
@@ -989,6 +1028,10 @@ async def settings_cmd(message: Message):
         f"<b>Услуги:</b> {html.escape(get_setting('services'))}\n"
         f"<b>Фото:</b> {'есть' if get_setting('photo_file_id') else 'нет'}\n\n"
         f"Команды:\n"
+        f"/admin — последние 10 заявок\n"
+        f"/active — только активные заявки\n"
+        f"/stats — статистика\n"
+        f"/export — выгрузка CSV\n"
         f"/edit_services — список услуг через запятую\n"
         f"/edit_prices — текст цен\n"
         f"/edit_contacts — контакты\n"
@@ -1132,6 +1175,23 @@ async def del_photo_cmd(message: Message):
         return
     set_setting("photo_file_id", "")
     await message.answer("🗑 Фото удалено.")
+
+
+@dp.message(StateFilter(AdminForm.note) & ~F.text.startswith("/"))
+async def save_note(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    data = await state.get_data()
+    req_id = data.get("note_req_id")
+    note = (message.text or "").strip()[:500]
+    await state.clear()
+    await state.set_state(None)
+    if not req_id or not note:
+        await message.answer("Заметка отменена.")
+        return
+    add_note(req_id, note)
+    total = len(get_notes(req_id))
+    await message.answer(f"✅ Заметка сохранена к заявке #{req_id}. Всего заметок: {total}")
 
 
 async def process_reminders(bot: Bot):
