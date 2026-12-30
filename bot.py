@@ -332,6 +332,23 @@ def build_ics(req_id, name, service, d_str, t_str):
     return ics.encode("utf-8")
 
 
+async def safe_delete(message: Message):
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def delete_prompt(bot: Bot, chat_id: int, state: FSMContext):
+    data = await state.get_data()
+    pid = data.get("prompt_id")
+    if pid:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=pid)
+        except Exception:
+            pass
+
+
 def main_kb():
     rows = [
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="new_request")],
@@ -486,7 +503,8 @@ async def start(message: Message, state: FSMContext, bot: Bot):
 
 
 @dp.message(Command("cancel"))
-async def cancel_cmd(message: Message, state: FSMContext):
+async def cancel_cmd(message: Message, state: FSMContext, bot: Bot):
+    await delete_prompt(bot, message.chat.id, state)
     await state.clear()
     await state.set_state(None)
     await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
@@ -496,11 +514,9 @@ async def cancel_cmd(message: Message, state: FSMContext):
 async def cancel_inline(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(None)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer("Отменено.", reply_markup=main_kb())
+    await safe_delete(callback.message)
+    await callback.message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
+    await callback.message.answer(get_setting("welcome_text"), reply_markup=main_kb())
     await callback.answer()
 
 
@@ -518,21 +534,25 @@ async def new_request(callback: CallbackQuery, state: FSMContext):
         await callback.answer(f"Подождите {wait} сек", show_alert=True)
         return
 
+    await safe_delete(callback.message)
+
     last_req = get_last_request(user_id)
     if last_req:
         name, phone = last_req
         await state.set_state(Form.returning)
         await state.update_data(prev_name=name, prev_phone=phone)
-        await callback.message.answer(
+        msg = await callback.message.answer(
             f"Здравствуйте, {html.escape(name)}! Использовать ваши данные?\n"
             f"👤 {html.escape(name)}\n📞 {html.escape(phone)}",
             reply_markup=returning_kb()
         )
+        await state.update_data(prompt_id=msg.message_id)
         await callback.answer()
         return
 
     await state.set_state(Form.name)
-    await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
+    msg = await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
@@ -541,28 +561,26 @@ async def returning_yes(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.update_data(name=data["prev_name"], phone=data["prev_phone"])
     await state.set_state(Form.service)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await safe_delete(callback.message)
+    msg = await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
 @dp.callback_query(Form.returning, F.data == "returning_no")
 async def returning_no(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Form.name)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
+    await safe_delete(callback.message)
+    msg = await callback.message.answer("Как вас зовут?", reply_markup=name_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
 @dp.message(Form.name)
-async def get_name(message: Message, state: FSMContext):
+async def get_name(message: Message, state: FSMContext, bot: Bot):
     if message.text == "❌ Отмена":
+        await delete_prompt(bot, message.chat.id, state)
+        await safe_delete(message)
         await state.clear()
         await state.set_state(None)
         await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
@@ -575,25 +593,33 @@ async def get_name(message: Message, state: FSMContext):
     if len(name) < 2:
         await message.answer("Напишите имя, минимум 2 символа.")
         return
+    await delete_prompt(bot, message.chat.id, state)
+    await safe_delete(message)
     await state.update_data(name=name)
     await state.set_state(Form.phone)
-    await message.answer(
+    msg = await message.answer(
         "📞 Отправьте номер кнопкой ниже или напишите его в чат:",
         reply_markup=phone_kb()
     )
+    await state.update_data(prompt_id=msg.message_id)
 
 
 @dp.message(Form.phone)
-async def get_phone(message: Message, state: FSMContext):
+async def get_phone(message: Message, state: FSMContext, bot: Bot):
     if message.text == "❌ Отмена":
+        await delete_prompt(bot, message.chat.id, state)
+        await safe_delete(message)
         await state.clear()
         await state.set_state(None)
         await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
         await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
         return
     if message.text == "← Назад":
+        await delete_prompt(bot, message.chat.id, state)
+        await safe_delete(message)
         await state.set_state(Form.name)
-        await message.answer("Как вас зовут?", reply_markup=name_kb())
+        msg = await message.answer("Как вас зовут?", reply_markup=name_kb())
+        await state.update_data(prompt_id=msg.message_id)
         return
 
     from_contact = bool(message.contact and message.contact.phone_number)
@@ -603,10 +629,13 @@ async def get_phone(message: Message, state: FSMContext):
         await message.answer("❌ Неверный номер. Попробуйте ещё раз:")
         return
 
+    await delete_prompt(bot, message.chat.id, state)
+    await safe_delete(message)
     await state.update_data(phone=phone)
     await state.set_state(Form.service)
     await message.answer("✅ Номер сохранён.", reply_markup=ReplyKeyboardRemove())
-    await message.answer(get_setting("services_header"), reply_markup=services_kb())
+    msg = await message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await state.update_data(prompt_id=msg.message_id)
 
 
 @dp.callback_query(Form.service, F.data.startswith("svc:"))
@@ -618,11 +647,9 @@ async def get_service(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(service=services[idx])
     await state.set_state(Form.date)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await safe_delete(callback.message)
+    msg = await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
@@ -630,23 +657,22 @@ async def get_service(callback: CallbackQuery, state: FSMContext):
 async def get_date(callback: CallbackQuery, state: FSMContext):
     date_str = callback.data.split(":", 1)[1]
     times = get_available_times(date_str)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    await safe_delete(callback.message)
     if not times:
-        await callback.message.answer(
+        msg = await callback.message.answer(
             "На эту дату нет свободных слотов. Выберите другую.",
             reply_markup=date_kb()
         )
+        await state.update_data(prompt_id=msg.message_id)
         await callback.answer()
         return
     await state.update_data(appointment_date=date_str)
     await state.set_state(Form.time)
-    await callback.message.answer(
+    msg = await callback.message.answer(
         f"Выберите время на {date_str}:",
         reply_markup=time_kb(date_str)
     )
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
@@ -659,34 +685,31 @@ async def get_time(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(appointment_time=time_str)
     await state.set_state(Form.comment)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(
+    await safe_delete(callback.message)
+    msg = await callback.message.answer(
         "Комментарий? Если нет — нажмите «Пропустить».",
         reply_markup=comment_kb()
     )
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
 @dp.callback_query(Form.comment, F.data == "skip_comment")
 async def skip_comment(callback: CallbackQuery, state: FSMContext):
     await state.update_data(comment="-")
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    await safe_delete(callback.message)
     await show_confirm(callback.message, state)
     await callback.answer()
 
 
 @dp.message(Form.comment)
-async def get_comment(message: Message, state: FSMContext):
+async def get_comment(message: Message, state: FSMContext, bot: Bot):
     if not message.text:
         await message.answer("Напишите комментарий текстом или нажмите «Пропустить».")
         return
     comment = message.text.strip() or "-"
+    await delete_prompt(bot, message.chat.id, state)
+    await safe_delete(message)
     await state.update_data(comment=comment)
     await show_confirm(message, state)
 
@@ -706,7 +729,8 @@ async def show_confirm(message: Message, state: FSMContext):
         f"⚠️ {html.escape(consent)}\n\n"
         "Подтвердить?"
     )
-    await message.answer(text, reply_markup=confirm_kb())
+    msg = await message.answer(text, reply_markup=confirm_kb())
+    await state.update_data(prompt_id=msg.message_id)
 
 
 @dp.callback_query(Form.confirm, F.data == "confirm")
@@ -717,8 +741,10 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
 
     if is_slot_taken(data["appointment_date"], data["appointment_time"]):
         await callback.answer("Слот только что заняли. Выберите другой.", show_alert=True)
+        await safe_delete(callback.message)
         await state.set_state(Form.date)
-        await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        msg = await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        await state.update_data(prompt_id=msg.message_id)
         return
 
     req_id = save_request(
@@ -729,11 +755,8 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
     _last_request_time[user_id] = datetime.now(timezone.utc).timestamp()
     await state.clear()
     await state.set_state(None)
+    await safe_delete(callback.message)
 
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     await callback.message.answer(
         f"✅ Заявка №{req_id} принята! Мы свяжемся с вами.",
         reply_markup=main_kb()
@@ -782,7 +805,7 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         admin_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [
-                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="📋 Скопировать номер", callback_data=f"copy_phone:{req_id}"),
                 InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
             ],
             [
@@ -797,6 +820,20 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         ])
         await bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_kb, parse_mode="HTML")
     await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("copy_phone:"))
+async def copy_phone(callback: CallbackQuery):
+    req_id = int(callback.data.split(":")[1])
+    row = get_request_full(req_id)
+    if not row:
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    await callback.message.answer(
+        f"📞 Номер клиента #{req_id}:\n<code>{html.escape(row[2])}</code>",
+        parse_mode="HTML"
+    )
+    await callback.answer("Номер отправлен — нажмите, чтобы скопировать")
 
 
 @dp.callback_query(F.data.startswith("cal:"))
@@ -883,10 +920,7 @@ async def cancel_btn(callback: CallbackQuery, state: FSMContext):
 async def back_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(None)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    await safe_delete(callback.message)
     await callback.message.answer(get_setting("welcome_text"), reply_markup=main_kb())
     await callback.answer()
 
@@ -894,22 +928,18 @@ async def back_main(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "back:service")
 async def back_service(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Form.service)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await safe_delete(callback.message)
+    msg = await callback.message.answer(get_setting("services_header"), reply_markup=services_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
 @dp.callback_query(F.data == "back:date")
 async def back_date(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Form.date)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await safe_delete(callback.message)
+    msg = await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
@@ -917,34 +947,31 @@ async def back_date(callback: CallbackQuery, state: FSMContext):
 async def back_time(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     date_str = data.get("appointment_date")
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    await safe_delete(callback.message)
     if not date_str:
         await state.set_state(Form.date)
-        await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        msg = await callback.message.answer("Выберите дату:", reply_markup=date_kb())
+        await state.update_data(prompt_id=msg.message_id)
         await callback.answer()
         return
     await state.set_state(Form.time)
-    await callback.message.answer(
+    msg = await callback.message.answer(
         f"Выберите время на {date_str}:",
         reply_markup=time_kb(date_str)
     )
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
 @dp.callback_query(F.data == "back:comment")
 async def back_comment(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Form.comment)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(
+    await safe_delete(callback.message)
+    msg = await callback.message.answer(
         "Комментарий? Если нет — нажмите «Пропустить».",
         reply_markup=comment_kb()
     )
+    await state.update_data(prompt_id=msg.message_id)
     await callback.answer()
 
 
@@ -994,7 +1021,7 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [
-                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="📋 Скопировать номер", callback_data=f"copy_phone:{req_id}"),
                 InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
             ],
             [InlineKeyboardButton(text="✅ Закрыть заявку", callback_data=f"adm:close:{req_id}")],
@@ -1023,7 +1050,7 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [
-                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="📋 Скопировать номер", callback_data=f"copy_phone:{req_id}"),
                 InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
             ],
             [InlineKeyboardButton(text="✅ Заявка закрыта", callback_data="noop")],
