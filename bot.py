@@ -48,13 +48,19 @@ MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", 
 _last_request_time = {}
 
 
-def normalize_ru_phone(raw: str):
+def normalize_ru_phone(raw: str, from_contact: bool = False):
     if not raw:
         return None
     s = raw.strip()
-    if not (s.startswith("8") or s.startswith("+7")):
-        return None
     digits = "".join(c for c in s if c.isdigit())
+
+    if from_contact:
+        if len(digits) == 11 and digits[0] in ("7", "8") and digits[1] == "9":
+            return f"+7 {digits[1:4]} {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+        return None
+
+    if not (s.startswith("8") or s.startswith("+7") or s.startswith("7")):
+        return None
     if len(digits) != 11:
         return None
     if digits[0] not in ("7", "8"):
@@ -490,7 +496,7 @@ async def get_name(message: Message, state: FSMContext):
     await state.update_data(name=name)
     await state.set_state(Form.phone)
     await message.answer(
-        "Отправьте номер кнопкой ниже или введите вручную в формате 8 9XX XXX XX XX / +7 9XX XXX XX XX:",
+        "📞 Отправьте номер кнопкой ниже или напишите его в чат:",
         reply_markup=phone_kb()
     )
 
@@ -508,13 +514,11 @@ async def get_phone(message: Message, state: FSMContext):
         await message.answer("Как вас зовут?", reply_markup=name_kb())
         return
 
-    raw_phone = message.contact.phone_number if (message.contact and message.contact.phone_number) else (message.text or "")
-    phone = normalize_ru_phone(raw_phone)
+    from_contact = bool(message.contact and message.contact.phone_number)
+    raw_phone = message.contact.phone_number if from_contact else (message.text or "")
+    phone = normalize_ru_phone(raw_phone, from_contact=from_contact)
     if not phone:
-        await message.answer(
-            "❌ Неверный номер. Нужен российский мобильный в формате "
-            "8 9XX XXX XX XX или +7 9XX XXX XX XX (11 цифр, после 8/+7 должна быть 9)."
-        )
+        await message.answer("❌ Неверный номер. Попробуйте ещё раз:")
         return
 
     await state.update_data(phone=phone)
