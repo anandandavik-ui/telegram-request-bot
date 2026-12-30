@@ -688,7 +688,7 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         admin_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [
-                InlineKeyboardButton(text="✅ В работу", callback_data=f"adm:take:{req_id}"),
+                InlineKeyboardButton(text="💼 В работу", callback_data=f"adm:take:{req_id}"),
                 InlineKeyboardButton(text="❌ Отклонить", callback_data=f"adm:reject:{req_id}"),
             ],
             [
@@ -904,6 +904,28 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "noop")
 async def noop(callback: CallbackQuery):
     await callback.answer("Статус уже обновлён")
+
+
+@dp.message(AdminForm.note)
+async def save_note(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    if message.text and message.text.startswith("/"):
+        await state.clear()
+        await state.set_state(None)
+        await message.answer("Ввод заметки отменён. Отправьте команду ещё раз.")
+        return
+    data = await state.get_data()
+    req_id = data.get("note_req_id")
+    note = (message.text or "").strip()[:500]
+    await state.clear()
+    await state.set_state(None)
+    if not req_id or not note:
+        await message.answer("Заметка отменена (пустой текст).")
+        return
+    add_note(req_id, note)
+    total = len(get_notes(req_id))
+    await message.answer(f"✅ Заметка сохранена к заявке #{req_id}. Всего заметок: {total}")
 
 
 @dp.message(Command("admin"))
@@ -1175,23 +1197,6 @@ async def del_photo_cmd(message: Message):
         return
     set_setting("photo_file_id", "")
     await message.answer("🗑 Фото удалено.")
-
-
-@dp.message(StateFilter(AdminForm.note) & ~F.text.startswith("/"))
-async def save_note(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    data = await state.get_data()
-    req_id = data.get("note_req_id")
-    note = (message.text or "").strip()[:500]
-    await state.clear()
-    await state.set_state(None)
-    if not req_id or not note:
-        await message.answer("Заметка отменена.")
-        return
-    add_note(req_id, note)
-    total = len(get_notes(req_id))
-    await message.answer(f"✅ Заметка сохранена к заявке #{req_id}. Всего заметок: {total}")
 
 
 async def process_reminders(bot: Bot):
