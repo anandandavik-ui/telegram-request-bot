@@ -203,11 +203,9 @@ async def get_phone(message: Message, state: FSMContext):
         await message.answer("Похоже, это не телефон. Напишите номер ещё раз.")
         return
     await state.update_data(phone=phone)
-    await state.set_state(Form.service)
-    await message.answer(
-        "Выберите услугу:",
-        reply_markup=services_kb()
-    )
+    await state.set_state(Form.service)    
+    await message.answer("✅ Номер сохранён.", reply_markup=ReplyKeyboardRemove())
+    await message.answer("Выберите услугу:", reply_markup=services_kb())
 
 
 @dp.callback_query(Form.service, F.data.startswith("svc:"))
