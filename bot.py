@@ -13,7 +13,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, CallbackQuery, BufferedInputFile,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove,
+    ChatAction, ErrorEvent
 )
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -37,8 +38,10 @@ DEFAULT_SETTINGS = {
     "contacts_text": "📞 <b>Контакты</b>\n\nТелефон: +7 999 000-00-00\nTelegram: @ваш_ник\nАдрес: укажите здесь",
     "welcome_text": "👋 Здравствуйте! Я помогу быстро оставить заявку. Выберите действие в меню ниже.",
     "photo_file_id": "",
+    "start_photo_file_id": "",
     "consent_text": "Нажимая «Согласен», вы даёте согласие на обработку персональных данных.",
     "morning_sent_date": "",
+    "backup_sent_date": "",
     "services_header": "Выберите услугу:",
 }
 
@@ -46,6 +49,8 @@ WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 
 _last_request_time = {}
+BOT_USERNAME = ""
+BOT_INSTANCE = None
 
 
 def normalize_ru_phone(raw: str, from_contact: bool = False):
@@ -87,6 +92,8 @@ def init_db():
             status TEXT DEFAULT 'new',
             consent INTEGER DEFAULT 0,
             reminder_sent INTEGER DEFAULT 0,
+            review_sent INTEGER DEFAULT 0,
+            review_score INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -110,6 +117,8 @@ def init_db():
         ("admin_note", "TEXT DEFAULT ''"),
         ("consent", "INTEGER DEFAULT 0"),
         ("reminder_sent", "INTEGER DEFAULT 0"),
+        ("review_sent", "INTEGER DEFAULT 0"),
+        ("review_score", "INTEGER DEFAULT 0"),
     ]
     for col, typedef in migrations:
         try:
@@ -183,6 +192,28 @@ def get_client_history(user_id):
     ).fetchall()
     conn.close()
     return rows
+
+
+def get_client_requests(user_id):
+    conn = sqlite3.connect("requests.db")
+    rows = conn.execute(
+        "SELECT id, service, appointment_date, appointment_time, status "
+        "FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        (user_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_request_full(req_id):
+    conn = sqlite3.connect("requests.db")
+    row = conn.execute(
+        "SELECT id, name, phone, service, appointment_date, appointment_time, status, user_id "
+        "FROM requests WHERE id=?",
+        (req_id,)
+    ).fetchone()
+    conn.close()
+    return row
 
 
 def add_note(req_id, text):
@@ -274,15 +305,48 @@ def get_available_times(date_str):
     return result
 
 
+def build_ics(req_id, name, service, d_str, t_str):
+    try:
+        dt_start = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+    dt_end = dt_start + timedelta(hours=1)
+    fmt = "%Y%m%dT%H%M%S"
+    now = datetime.utcnow().strftime(fmt) + "Z"
+    ics = (
+        "BEGIN:VCALENDAR\r\n"
+        "VERSION:2.0\r\n"
+        "PRODID:-//ZayavkiBot//RU\r\n"
+        "CALSCALE:GREGORIAN\r\n"
+        "BEGIN:VEVENT\r\n"
+        f"UID:req{req_id}@zayavki-bot\r\n"
+        f"DTSTAMP:{now}\r\n"
+        f"DTSTART:{dt_start.strftime(fmt)}\r\n"
+        f"DTEND:{dt_end.strftime(fmt)}\r\n"
+        f"SUMMARY:{service}\r\n"
+        f"DESCRIPTION:Заявка №{req_id} — {name}\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    return ics.encode("utf-8")
+
+
 def main_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="new_request")],
         [
             InlineKeyboardButton(text="💼 Услуги и цены", callback_data="prices"),
             InlineKeyboardButton(text="📞 Контакты", callback_data="contacts"),
         ],
+        [InlineKeyboardButton(text="📋 Мои записи", callback_data="my_requests")],
         [InlineKeyboardButton(text="❓ Помощь", callback_data="help")],
-    ])
+    ]
+    if BOT_USERNAME:
+        rows.insert(-1, [InlineKeyboardButton(
+            text="📤 Поделиться ботом",
+            url=f"https://t.me/share/url?url=https://t.me/{BOT_USERNAME}"
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def services_kb():
@@ -387,6 +451,7 @@ class AdminForm(StatesGroup):
     edit_welcome = State()
     edit_consent = State()
     note = State()
+    start_photo = State()
 
 
 dp = Dispatcher()
@@ -396,11 +461,27 @@ def is_admin(user_id):
     return ADMIN_ID and user_id == ADMIN_ID
 
 
+async def typing(chat_id: int, bot: Bot):
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    except Exception:
+        pass
+
+
 @dp.message(Command("start"))
-async def start(message: Message, state: FSMContext):
+async def start(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     await state.set_state(None)
-    await message.answer(get_setting("welcome_text"), reply_markup=main_kb())
+    await typing(message.chat.id, bot)
+    photo_id = get_setting("start_photo_file_id")
+    welcome = get_setting("welcome_text")
+    if photo_id:
+        try:
+            await message.answer_photo(photo=photo_id, caption=welcome, reply_markup=main_kb(), parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await message.answer(welcome, reply_markup=main_kb())
 
 
 @dp.message(Command("cancel"))
@@ -656,6 +737,13 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         f"✅ Заявка №{req_id} принята! Мы свяжемся с вами.",
         reply_markup=main_kb()
     )
+    cal_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Добавить в календарь", callback_data=f"cal:{req_id}")]
+    ])
+    await callback.message.answer(
+        "Хотите добавить запись в календарь?",
+        reply_markup=cal_kb
+    )
 
     if ADMIN_ID:
         conn = sqlite3.connect("requests.db")
@@ -677,6 +765,7 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
                 f"последняя услуга: {html.escape(last_service)}"
             )
         user_line = f"@{username}" if username else f"ID {user_id}"
+        digits = "".join(c for c in data['phone'] if c.isdigit())
 
         admin_text = (
             f"🔔 <b>Новая заявка #{req_id}</b>\n\n"
@@ -692,6 +781,10 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         admin_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
             [
+                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
+            ],
+            [
                 InlineKeyboardButton(text="💼 В работу", callback_data=f"adm:take:{req_id}"),
                 InlineKeyboardButton(text="❌ Отклонить", callback_data=f"adm:reject:{req_id}"),
             ],
@@ -703,6 +796,81 @@ async def confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         ])
         await bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_kb, parse_mode="HTML")
     await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cal:"))
+async def calendar_ics(callback: CallbackQuery):
+    req_id = int(callback.data.split(":")[1])
+    row = get_request_full(req_id)
+    if not row or row[7] != callback.from_user.id:
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    data = build_ics(row[0], row[1], row[3], row[4], row[5])
+    if not data:
+        await callback.answer("Не удалось создать файл", show_alert=True)
+        return
+    file = BufferedInputFile(data, filename=f"zayavka_{req_id}.ics")
+    await callback.message.answer_document(file, caption="📅 Файл для календаря")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "my_requests")
+async def my_requests(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    rows = get_client_requests(user_id)
+    if not rows:
+        await callback.answer("У вас пока нет заявок", show_alert=True)
+        return
+    icons = {"new": "🆕", "taken": "🛠", "done": "✅", "rejected": "❌"}
+    lines = ["📋 <b>Ваши заявки:</b>"]
+    kb = []
+    for r in rows:
+        icon = icons.get(r[4], "•")
+        lines.append(
+            f"{icon} <b>#{r[0]}</b> | {html.escape(r[1])}\n"
+            f"   {r[2] or '-'} {r[3] or ''}"
+        )
+        if r[4] in ("new", "taken"):
+            kb.append([InlineKeyboardButton(
+                text=f"❌ Отменить #{r[0]}",
+                callback_data=f"cancel_req:{r[0]}"
+            )])
+    await callback.message.answer(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb) if kb else None,
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cancel_req:"))
+async def cancel_req(callback: CallbackQuery, bot: Bot):
+    req_id = int(callback.data.split(":")[1])
+    row = get_request_full(req_id)
+    if not row or row[7] != callback.from_user.id:
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    if row[6] not in ("new", "taken"):
+        await callback.answer("Эту заявку уже нельзя отменить", show_alert=True)
+        return
+    set_status(req_id, "rejected")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(f"❌ Заявка №{req_id} отменена.")
+    await callback.answer("Отменено")
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"❌ <b>Клиент отменил заявку #{req_id}</b>\n"
+                f"👤 {html.escape(row[1])} | 📞 {html.escape(row[2])}\n"
+                f"💼 {html.escape(row[3])} | {row[4] or '-'} {row[5] or ''}",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
 
 
 @dp.callback_query(F.data == "cancel")
@@ -809,7 +977,7 @@ async def help_cb(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("adm:"))
-async def admin_action(callback: CallbackQuery, state: FSMContext):
+async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа")
         return
@@ -819,9 +987,15 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
     if action == "take":
         req_id = int(parts[2])
         set_status(req_id, "taken")
-        user_id = get_request_user(req_id)
+        row = get_request_full(req_id)
+        user_id = row[7] if row else 0
+        digits = "".join(c for c in (row[2] if row else "") if c.isdigit())
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
+            [
+                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
+            ],
             [InlineKeyboardButton(text="✅ Закрыть заявку", callback_data=f"adm:close:{req_id}")],
             [
                 InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
@@ -833,13 +1007,24 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         except Exception:
             pass
         await callback.answer("Заявка взята в работу")
+        if user_id:
+            try:
+                await bot.send_message(user_id, f"💼 Ваша заявка №{req_id} взята в работу.")
+            except Exception:
+                pass
 
     elif action == "close":
         req_id = int(parts[2])
         set_status(req_id, "done")
-        user_id = get_request_user(req_id)
+        row = get_request_full(req_id)
+        user_id = row[7] if row else 0
+        digits = "".join(c for c in (row[2] if row else "") if c.isdigit())
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
+            [
+                InlineKeyboardButton(text="📞 Позвонить", url=f"tel:+{digits}"),
+                InlineKeyboardButton(text="🟢 WhatsApp", url=f"https://wa.me/{digits}"),
+            ],
             [InlineKeyboardButton(text="✅ Заявка закрыта", callback_data="noop")],
             [
                 InlineKeyboardButton(text="📝 + Заметка", callback_data=f"adm:note:{req_id}"),
@@ -851,10 +1036,17 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         except Exception:
             pass
         await callback.answer("Заявка закрыта ✅")
+        if user_id:
+            try:
+                await bot.send_message(user_id, f"✅ Ваша заявка №{req_id} закрыта. Спасибо, что обратились!")
+            except Exception:
+                pass
 
     elif action == "reject":
         req_id = int(parts[2])
         set_status(req_id, "rejected")
+        row = get_request_full(req_id)
+        user_id = row[7] if row else 0
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отклонено", callback_data="noop")],
         ])
@@ -863,6 +1055,11 @@ async def admin_action(callback: CallbackQuery, state: FSMContext):
         except Exception:
             pass
         await callback.answer("Отмечено: отклонено")
+        if user_id:
+            try:
+                await bot.send_message(user_id, f"❌ К сожалению, заявка №{req_id} отклонена. Свяжитесь с нами, если это ошибка.")
+            except Exception:
+                pass
 
     elif action == "note":
         req_id = int(parts[2])
@@ -1044,6 +1241,24 @@ async def export_cmd(message: Message):
     await message.answer_document(file, caption=f"Экспорт заявок: {len(rows)} шт.")
 
 
+@dp.message(Command("backup"))
+async def backup_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("Нет доступа.")
+        return
+    try:
+        with open("requests.db", "rb") as f:
+            data = f.read()
+    except Exception as e:
+        await message.answer(f"Не удалось прочитать базу: {e}")
+        return
+    file = BufferedInputFile(
+        data,
+        filename=f"requests_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
+    )
+    await message.answer_document(file, caption="🗄 Резервная копия базы")
+
+
 @dp.message(Command("settings"))
 async def settings_cmd(message: Message):
     if not is_admin(message.from_user.id):
@@ -1052,19 +1267,23 @@ async def settings_cmd(message: Message):
     text = (
         f"⚙️ <b>Настройки</b>\n\n"
         f"<b>Услуги:</b> {html.escape(get_setting('services'))}\n"
-        f"<b>Фото:</b> {'есть' if get_setting('photo_file_id') else 'нет'}\n\n"
+        f"<b>Фото цен:</b> {'есть' if get_setting('photo_file_id') else 'нет'}\n"
+        f"<b>Фото /start:</b> {'есть' if get_setting('start_photo_file_id') else 'нет'}\n\n"
         f"Команды:\n"
         f"/admin — последние 10 заявок\n"
         f"/active — только активные заявки\n"
         f"/stats — статистика\n"
         f"/export — выгрузка CSV\n"
+        f"/backup — резервная копия базы\n"
         f"/edit_services — список услуг через запятую\n"
         f"/edit_prices — текст цен\n"
         f"/edit_contacts — контакты\n"
         f"/edit_welcome — приветствие\n"
         f"/edit_consent — текст согласия\n"
-        f"/set_photo — прислать фото для «Услуги и цены»\n"
-        f"/del_photo — удалить фото"
+        f"/set_photo — фото для «Услуги и цены»\n"
+        f"/del_photo — удалить фото цен\n"
+        f"/set_start_photo — фото при /start\n"
+        f"/del_start_photo — удалить фото /start"
     )
     await message.answer(text, parse_mode="HTML")
 
@@ -1203,6 +1422,51 @@ async def del_photo_cmd(message: Message):
     await message.answer("🗑 Фото удалено.")
 
 
+@dp.message(Command("set_start_photo"))
+async def set_start_photo_cmd(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminForm.start_photo)
+    await message.answer("Отправьте фото, которое будет показываться при /start.")
+
+
+@dp.message(F.photo, AdminForm.start_photo)
+async def save_start_photo(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    file_id = message.photo[-1].file_id
+    set_setting("start_photo_file_id", file_id)
+    await state.clear()
+    await state.set_state(None)
+    await message.answer("✅ Фото /start сохранено.")
+
+
+@dp.message(Command("del_start_photo"))
+async def del_start_photo_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    set_setting("start_photo_file_id", "")
+    await message.answer("🗑 Фото /start удалено.")
+
+
+async def send_db_backup(bot: Bot):
+    if not ADMIN_ID:
+        return
+    try:
+        with open("requests.db", "rb") as f:
+            data = f.read()
+    except Exception:
+        return
+    file = BufferedInputFile(
+        data,
+        filename=f"auto_backup_{datetime.now().strftime('%Y%m%d')}.db"
+    )
+    try:
+        await bot.send_document(ADMIN_ID, file, caption="🗄 Автобэкап базы")
+    except Exception:
+        pass
+
+
 async def process_reminders(bot: Bot):
     local_now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET_HOURS)
 
@@ -1236,7 +1500,40 @@ async def process_reminders(bot: Bot):
             conn.commit()
             conn.close()
 
+    # Запрос отзыва через день после записи
+    conn = sqlite3.connect("requests.db")
+    review_rows = conn.execute(
+        "SELECT id, user_id, service, appointment_date, appointment_time "
+        "FROM requests "
+        "WHERE status IN ('taken','done') AND review_sent=0 "
+        "AND appointment_date IS NOT NULL AND appointment_time IS NOT NULL"
+    ).fetchall()
+    conn.close()
+    for r in review_rows:
+        req_id, user_id, service, d_str, t_str = r
+        try:
+            appointment = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        if local_now >= appointment + timedelta(days=1):
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=str(i), callback_data=f"review:{req_id}:{i}") for i in (1, 2, 3, 4, 5)]
+            ])
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"⭐ Оцените обслуживание по заявке №{req_id} («{service}») от 1 до 5:",
+                    reply_markup=kb
+                )
+            except Exception:
+                pass
+            conn = sqlite3.connect("requests.db")
+            conn.execute("UPDATE requests SET review_sent=1 WHERE id=?", (req_id,))
+            conn.commit()
+            conn.close()
+
     today_str = local_now.date().isoformat()
+
     if get_setting("morning_sent_date", "") != today_str and local_now.hour >= 9:
         conn = sqlite3.connect("requests.db")
         rows = conn.execute(
@@ -1258,6 +1555,49 @@ async def process_reminders(bot: Bot):
                 pass
         set_setting("morning_sent_date", today_str)
 
+    if get_setting("backup_sent_date", "") != today_str and local_now.hour >= 3:
+        await send_db_backup(bot)
+        set_setting("backup_sent_date", today_str)
+
+
+@dp.callback_query(F.data.startswith("review:"))
+async def review_cb(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split(":")
+    req_id = int(parts[1])
+    score = int(parts[2])
+    conn = sqlite3.connect("requests.db")
+    conn.execute("UPDATE requests SET review_score=? WHERE id=?", (score, req_id))
+    conn.commit()
+    conn.close()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(f"Спасибо за оценку! Вы поставили {score}/5 ⭐")
+    await callback.answer("Спасибо!")
+    if ADMIN_ID:
+        stars = "⭐" * score
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"⭐ Клиент оценил заявку #{req_id}: {score}/5 {stars}"
+            )
+        except Exception:
+            pass
+
+
+@dp.errors()
+async def errors_handler(event: ErrorEvent):
+    if ADMIN_ID and BOT_INSTANCE:
+        try:
+            await BOT_INSTANCE.send_message(
+                ADMIN_ID,
+                f"⚠️ Ошибка в боте:\n{type(event.exception).__name__}: {event.exception}"
+            )
+        except Exception:
+            pass
+    return True
+
 
 async def reminder_loop(bot: Bot):
     while True:
@@ -1269,10 +1609,17 @@ async def reminder_loop(bot: Bot):
 
 
 async def main():
+    global BOT_USERNAME, BOT_INSTANCE
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
     init_db()
     bot = Bot(token=TOKEN)
+    BOT_INSTANCE = bot
+    try:
+        me = await bot.get_me()
+        BOT_USERNAME = me.username or ""
+    except Exception:
+        BOT_USERNAME = ""
     asyncio.create_task(reminder_loop(bot))
     await dp.start_polling(bot)
 
